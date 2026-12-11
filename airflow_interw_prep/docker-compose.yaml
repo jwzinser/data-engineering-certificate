@@ -1,0 +1,243 @@
+# =============================================================================
+# Airflow 3.4 — local "production-like" stack for learning / interview prep.
+#
+# Based on the official compose file:
+#   https://airflow.apache.org/docs/apache-airflow/3.4.0/docker-compose.yaml
+#
+# Services
+#   postgres              -> Airflow METADATA DB  + a separate "warehouse" DB for our ETL
+#   redis                 -> Celery BROKER (task queue between scheduler and workers)
+#   airflow-init          -> one-shot: runs DB migrations, creates the admin user, fixes perms
+#   airflow-apiserver     -> UI + REST API + Execution API (tasks talk to this)   :8080
+#   airflow-scheduler     -> decides WHAT should run and WHEN, sends tasks to the executor
+#   airflow-dag-processor -> parses the files in dags/ and serializes them into the DB
+#   airflow-worker        -> Celery worker: actually RUNS the tasks
+#   airflow-triggerer     -> runs async "deferrable" operators/sensors
+#   flower (optional)     -> Celery monitoring UI :5555   (docker compose --profile flower up)
+#   airflow-cli (opt.)    -> run ad-hoc CLI commands     (docker compose run airflow-cli ...)
+#
+# NOT for real production: passwords are defaults, single Postgres, no TLS.
+# In real prod you'd use the official Helm chart on Kubernetes or a managed
+# service (MWAA, Cloud Composer, Astronomer).
+# =============================================================================
+
+x-airflow-common:
+  &airflow-common
+  # We EXTEND the official image (see Dockerfile) instead of using
+  # _PIP_ADDITIONAL_REQUIREMENTS, which reinstalls packages on every container start.
+  build: .
+  image: ${AIRFLOW_IMAGE_NAME:-airflow-interw-prep:3.4.0}
+  env_file:
+    - ${ENV_FILE_PATH:-.env}
+  environment:
+    &airflow-common-env
+    # ---- Precedence: env var  >  airflow.cfg  >  built-in default -------------
+    # Format: AIRFLOW__{SECTION}__{KEY}
+    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://airflow:airflow@postgres/airflow
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql+psycopg://airflow:airflow@postgres/airflow
+    AIRFLOW__CELERY__BROKER_URL: redis://:@redis:6379/0
+    AIRFLOW__CORE__FERNET_KEY: ${FERNET_KEY:-}            # encrypts connection passwords/variables in the DB
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    # Airflow 3: workers don't touch the metadata DB directly; they call this API.
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: 'http://airflow-apiserver:8080/execution/'
+    # Shared secret so every component can sign/verify the JWTs tasks use.
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET:-airflow_jwt_secret}
+    AIRFLOW__API_AUTH__JWT_ISSUER: ${AIRFLOW__API_AUTH__JWT_ISSUER:-airflow}
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    # Point Airflow at OUR annotated config file (mounted from ./config).
+    AIRFLOW_CONFIG: '/opt/airflow/config/airflow.cfg'
+
+    # ---- Connections & Variables defined as env vars ----------------------------
+    # AIRFLOW_CONN_<CONN_ID> (URI or JSON) and AIRFLOW_VAR_<KEY>.
+    # They are NOT stored in the DB and do NOT show in the UI list, but tasks see them.
+    AIRFLOW_CONN_WAREHOUSE_DB: 'postgresql://airflow:airflow@postgres:5432/warehouse'
+    AIRFLOW_CONN_FS_DEFAULT: '{"conn_type": "fs", "extra": {"path": "/"}}'
+    AIRFLOW_VAR_STORES: '["NYC", "LA", "CHI", "MIA"]'
+    AIRFLOW_VAR_DATA_ROOT: '/opt/airflow/data'
+  volumes:
+    - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags          # DAG code (hot-reloaded)
+    - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs          # task logs
+    - ${AIRFLOW_PROJ_DIR:-.}/config:/opt/airflow/config      # airflow.cfg
+    - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins    # custom plugins
+    - ${AIRFLOW_PROJ_DIR:-.}/data:/opt/airflow/data          # files our pipeline produces
+    - ${AIRFLOW_PROJ_DIR:-.}/tests:/opt/airflow/tests        # DAG integrity tests
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    &airflow-common-depends-on
+    redis:
+      condition: service_healthy
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+      # Runs once, on first start (empty volume): creates the "warehouse" DB.
+      - ./postgres-init:/docker-entrypoint-initdb.d
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"   # so you can inspect it from your laptop (psql/DBeaver)
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  redis:
+    image: redis:7.2-bookworm
+    expose:
+      - 6379
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 30s
+      retries: 50
+      start_period: 30s
+    restart: always
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "${AIRFLOW_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-worker:
+    <<: *airflow-common
+    command: celery worker
+    healthcheck:
+      test: ["CMD-SHELL", 'celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    environment:
+      <<: *airflow-common-env
+      DUMB_INIT_SETSID: "0"   # lets Celery do a warm shutdown on SIGTERM
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-apiserver:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    # Scale horizontally with:  docker compose up -d --scale airflow-worker=3
+
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -v -p /opt/airflow/{logs,dags,plugins,config,data}
+        echo "Airflow version:" && /entrypoint airflow version
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/{logs,dags,plugins,config,data}
+        # The entrypoint handles _AIRFLOW_DB_MIGRATE and _AIRFLOW_WWW_USER_CREATE below.
+        /entrypoint airflow config list >/dev/null
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: 'true'                 # = airflow db migrate
+      _AIRFLOW_WWW_USER_CREATE: 'true'            # creates the admin user
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
+    user: "0:0"
+
+  airflow-cli:
+    <<: *airflow-common
+    profiles:
+      - debug
+    environment:
+      <<: *airflow-common-env
+      CONNECTION_CHECK_MAX_COUNT: "0"
+    command:
+      - bash
+      - -c
+      - airflow
+    depends_on:
+      <<: *airflow-common-depends-on
+
+  flower:
+    <<: *airflow-common
+    command: celery flower
+    profiles:
+      - flower
+    ports:
+      - "5555:5555"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:5555/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  postgres-db-volume:

@@ -1,0 +1,4 @@
+# Files/folders the DAG processor should NOT parse (regexp syntax by default).
+# Saves parse time and avoids "not a DAG" noise.
+sql/
+common/
