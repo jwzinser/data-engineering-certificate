@@ -147,3 +147,8 @@ GROUP BY sale_date;
 SELECT *
 FROM public.basics_results
 ORDER BY created_at DESC;
+
+\echo '\n=== W8. Results saved by 00_lala.py (flavor_classic). times_saved > 1 = re-run, but still one row'
+SELECT run_id, run_after, result, saved_at, times_saved
+FROM public.lala_results
+ORDER BY run_after DESC;

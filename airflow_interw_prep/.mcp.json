@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "airflow-oncall": {
+      "type": "stdio",
+      "command": "/Users/juanzinser/Documents/.venv-1/bin/python",
+      "args": ["-m", "oncall_agent.mcp_server"],
+      "env": {
+        "PYTHONPATH": "/Users/juanzinser/Documents/projects/data-engineering-certificate/airflow_interw_prep"
+      }
+    }
+  }
+}

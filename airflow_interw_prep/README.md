@@ -2,9 +2,9 @@
 
 A small project that runs a local Airflow cluster close to how it runs in production. Use it to learn Airflow by running, breaking and reading real DAGs:
 
-- **4 DAGs**, from beginner level up to a production-style pipeline
+- **5 DAGs**, from beginner level up to production-style pipelines, including **API → S3 (MinIO) → transform → S3**
 - **Bash, Python and SQL operators**, plus branching, sensors, TaskGroups, dynamic task mapping, XCom, data quality checks, Assets, callbacks and trigger rules
-- **A full Docker stack**: CeleryExecutor, Postgres, Redis, api-server, scheduler, dag-processor, worker and triggerer
+- **A full Docker stack**: CeleryExecutor, Postgres, Redis, api-server, scheduler, dag-processor, worker and triggerer, plus **MinIO** (local S3) and a **fake vendor API**
 - **An annotated `airflow.cfg`** that explains the settings that matter when you deploy
 - **DAG integrity tests** (pytest)
 
@@ -26,16 +26,18 @@ airflow_interw_prep/
 │   ├── 02_taskflow_basics.py      # same ideas with @dag/@task + mapping
 │   ├── retail_sales_pipeline.py   # THE complex DAG
 │   ├── sales_report_consumer.py   # triggered by an Asset, not by time
+│   ├── api_to_s3_lake.py          # APIs -> S3 raw -> clean -> curated (MinIO)
 │   ├── sql/                       # templated .sql files used by the pipeline
 │   ├── common/                    # shared code: assets, callbacks
 │   └── .airflowignore             # folders the DAG processor must not parse
+├── fake_api/server.py         # fake vendor APIs (orders, customers, fx) for api_to_s3_lake
 ├── plugins/                   # custom operators/hooks/macros would go here
 ├── tests/                     # DAG integrity tests
 ├── data/                      # files the pipeline writes (git-ignored)
 └── logs/                      # task logs (git-ignored)
 ```
 
-Suggested order: `01_basics_operators`, then `02_taskflow_basics`, then `retail_sales_pipeline`, then `sales_report_consumer`.
+Suggested order: `01_basics_operators`, then `02_taskflow_basics`, then `retail_sales_pipeline`, then `sales_report_consumer`, then `api_to_s3_lake`.
 
 ---
 
@@ -43,7 +45,7 @@ Suggested order: `01_basics_operators`, then `02_taskflow_basics`, then `retail_
 
 ### Prerequisites
 - Docker Desktop with **at least 4 GB RAM** (8 GB is better) and 2 CPUs.
-- Port **8080** (UI) and **5433** (Postgres) free. You can change both in `.env`.
+- Free ports: **8080** (Airflow UI), **5433** (Postgres), **19000/19001** (MinIO API/console), **8008** (fake API). All can be changed in `.env` (`AIRFLOW_PORT`, `POSTGRES_PORT`, `MINIO_PORT`, `MINIO_CONSOLE_PORT`, `FAKE_API_PORT`).
 
 ### First start
 
@@ -85,6 +87,8 @@ New DAGs start **paused** (`dags_are_paused_at_creation = True`). Unpause them w
 | Rebuild after changing requirements | `docker compose build && docker compose up -d` |
 | Scale Celery workers | `docker compose up -d --scale airflow-worker=3` |
 | Celery monitoring (Flower, :5555) | `docker compose --profile flower up -d` |
+| Browse the data lake (MinIO console) | http://localhost:19001 (minioadmin / minioadmin) |
+| Call the fake API yourself | `curl -H "X-API-Key: demo-key" "localhost:8008/v2/customers?page=1"` |
 | Query the warehouse from your laptop | `psql -h localhost -p 5433 -U airflow warehouse` (password `airflow`) |
 
 ### Useful Airflow CLI commands (interviewers like these)
@@ -266,6 +270,98 @@ curl -s -H "$H" "$API/dagRuns/<run_id>/taskInstances/validate_raw_files/tries"  
 ```
 Copy a `run_id` from the first call. Run ids like `manual__2026-12-10T20:21:52.971336+00:00` work as-is in the URL path.
 
+### Where everything is persisted (and what survives `down`)
+
+Both databases (`airflow` = metadata, `warehouse` = results) live in **one Postgres server**, whose files are in a Docker **named volume**:
+
+```yaml
+postgres:
+  volumes:
+    - postgres-db-volume:/var/lib/postgresql/data   # named volume, managed by Docker
+volumes:
+  postgres-db-volume:
+  minio-data:
+```
+
+| What | Where it lives | Survives `down` / `up`? | Survives `down -v`? |
+|---|---|---|---|
+| Metadata DB (runs, task instances, XComs, users, pools, serialized DAGs) | volume `airflow_interw_prep_postgres-db-volume` | ✅ | ❌ |
+| `warehouse` DB (fact/summary tables, `lala_results`) | same volume | ✅ | ❌ |
+| S3 lake (MinIO bucket `lake`) | volume `airflow_interw_prep_minio-data` | ✅ | ❌ |
+| Task logs | `./logs/` (bind mount, a normal folder) | ✅ | ✅ |
+| Pipeline files (CSVs, archives) | `./data/` (bind mount) | ✅ | ✅ |
+| DAGs, config, plugins | `./dags`, `./config`, `./plugins` (bind mounts) | ✅ | ✅ |
+| Fernet key, JWT secret | `.env` | ✅ | ✅ |
+| Redis queue | not persisted (container only) | ❌ in-flight messages lost | ❌ |
+
+- `docker compose down` deletes **containers**, never volumes. `-v` also deletes the **named volumes**, so both databases and the lake are gone; run `docker compose up airflow-init` again afterwards.
+- You can't browse the volume in Finder: on a Mac it sits inside Docker's Linux VM (`/var/lib/docker/volumes/...`). Inspect it with `docker volume inspect airflow_interw_prep_postgres-db-volume`.
+- **Keep the Fernet key with the DB.** Connection passwords stored in the metadata DB are encrypted with it; restore the DB with a different key and they can't be decrypted.
+- Losing Redis is harmless: queued tasks are re-queued by the scheduler, because the source of truth is the metadata DB.
+
+**Backup and restore:**
+
+```bash
+docker compose exec -T postgres pg_dumpall -U airflow > backup.sql          # both databases
+docker compose exec -T postgres pg_dump -U airflow airflow > airflow_meta.sql  # metadata only
+cat backup.sql | docker compose exec -T postgres psql -U airflow -d postgres  # restore into a fresh volume
+```
+
+**Keeping it small:** the metadata DB grows forever (`task_instance`, `xcom_v2`, `log`, `dag_run`). Purge old rows periodically:
+
+```bash
+docker compose exec airflow-scheduler airflow db clean --clean-before-timestamp 2026-12-01 --dry-run   # preview
+docker compose exec airflow-scheduler airflow db clean --clean-before-timestamp 2026-12-01 -y
+```
+
+**In production** the metadata DB is not a container with a volume. It's a managed Postgres (RDS/Aurora, Cloud SQL, Azure Database; MWAA/Composer/Astronomer run it for you) with automated backups and point-in-time recovery, usually behind **PgBouncer** because every component opens connections. Run `airflow db migrate` on every Airflow upgrade (back up first), and schedule `airflow db clean` as a maintenance DAG.
+
+
+### Secrets backend: Connections and Variables from Vault
+
+The stack runs a **HashiCorp Vault** container in dev mode, and Airflow is configured to read Connections and Variables from it (`docker-compose.yaml`, block "Secrets backend"):
+
+```yaml
+AIRFLOW__SECRETS__BACKEND: airflow.providers.hashicorp.secrets.vault.VaultBackend
+AIRFLOW__SECRETS__BACKEND_KWARGS: '{"url": "http://vault:8200", "token": "dev-root-token",
+  "mount_point": "secret", "connections_path": "airflow/connections", "variables_path": "airflow/variables"}'
+```
+
+`vault-init` seeds the demo secrets on every `up` (dev-mode Vault keeps them in memory only):
+
+| Vault path | Airflow sees it as |
+|---|---|
+| `secret/airflow/connections/vault_warehouse` (fields `conn_type`, `host`, `login`, `password`, `port`, `schema`) | Connection `vault_warehouse` |
+| `secret/airflow/variables/report_owner` (key `value`) | Variable `report_owner` |
+| `secret/airflow/variables/demo_precedence` = `from-vault` (and env var `AIRFLOW_VAR_DEMO_PRECEDENCE=from-env-var`) | Variable `demo_precedence` = **`from-vault`** |
+
+**Lookup order** (first match wins): **secrets backend → `AIRFLOW_CONN_*`/`AIRFLOW_VAR_*` env vars → metadata DB.** That's why `demo_precedence` returns the Vault value, and why `lake_bucket` (not in Vault) still comes from its env var.
+
+Try it:
+
+```bash
+docker compose exec airflow-scheduler airflow connections get vault_warehouse   # resolved from Vault
+docker compose exec airflow-scheduler airflow variables get demo_precedence      # from-vault
+docker compose exec airflow-scheduler airflow dags trigger secrets_backend_demo  # DAG 08 uses both
+```
+
+- Vault UI: http://localhost:18200 (token `dev-root-token`), or the CLI: `docker compose exec -e VAULT_ADDR=http://127.0.0.1:8200 -e VAULT_TOKEN=dev-root-token vault vault kv get secret/airflow/connections/vault_warehouse`.
+- DAG code doesn't change: `conn_id="vault_warehouse"`, `Variable.get("report_owner")`, `{{ var.value.report_owner }}` work exactly as with DB or env-var secrets.
+- Secrets from a backend **don't appear** in the UI's Admin → Connections/Variables lists, and aren't in the metadata DB.
+- Airflow 3: tasks ask the **API server**, which queries Vault. Setting `[workers] secrets_backend` lets workers query Vault directly (less load on the API server).
+- Each lookup misses Vault first for secrets that only exist elsewhere; backends cache optionally (`[secrets] use_cache`).
+
+**AWS Secrets Manager** is the same idea with a different class (amazon provider):
+
+```yaml
+AIRFLOW__SECRETS__BACKEND: airflow.providers.amazon.aws.secrets.secrets_manager.SecretsManagerBackend
+AIRFLOW__SECRETS__BACKEND_KWARGS: '{"connections_prefix": "airflow/connections", "variables_prefix": "airflow/variables", "region_name": "us-east-1"}'
+```
+
+Secret `airflow/connections/my_db` holds the connection (JSON fields or a URI); `airflow/variables/my_var` holds the value. Credentials come from the IAM role of the Airflow pods/instances, never from the config. GCP Secret Manager and Azure Key Vault have equivalent backends.
+
+**In production:** never use the dev root token. Vault uses `auth_type` `approle`, `kubernetes` or `aws_iam`, with a policy that only allows **read** on `secret/airflow/*`. The secrets backend is the standard answer to "where do credentials live?": out of the DAG code, out of the metadata DB, rotated centrally, with access audited by Vault/AWS.
+
 ---
 
 ## 4. Architecture: what each container does
@@ -345,6 +441,81 @@ The code marks each idea with `CONCEPT:`, so `grep CONCEPT dags/*.py` gives you 
 
 ### `sales_report_consumer`: data-aware scheduling
 `schedule=[DAILY_SALES_SUMMARY]` means "run whenever this Asset is updated". It has no cron and no sensor. It runs a SQL query, sends the rows to a TaskFlow task through `.output`, and prints a table.
+
+### `api_to_s3_lake`: APIs → S3 → transform → S3
+
+How API ingestion into a data lake usually looks. S3 is **MinIO** running locally. With real AWS only the `aws_default` connection changes; the DAG code stays the same.
+
+```
+ensure_bucket
+  └─ extract [orders | customers | fx_rates]   API  → s3://lake/raw/<source>/dt=<ds>/part-NNNN.jsonl     (bronze)
+       └─ transform                            raw  → s3://lake/clean/orders/dt=<ds>/orders.parquet      (silver)
+            └─ quality_checks                  fail fast, no retries
+                 └─ build_curated              clean → s3://lake/curated/daily_sales_by_country/dt=<ds>/ (gold)
+                                               + _SUCCESS marker + Asset event
+```
+
+The three sources come from [fake_api/server.py](fake_api/server.py). Each behaves like a different vendor:
+
+| Source | Endpoint | Shape | Load type |
+|---|---|---|---|
+| orders | `/v1/orders?updated_since=&updated_until=&page=` | paginated list | **incremental** (this run's window only) |
+| customers | `/v2/customers?page=` | paginated list | full snapshot |
+| fx_rates | `/latest?date=` | one JSON object | daily snapshot |
+
+All of them require an `X-API-Key` header and fail 5% of requests with a 503 (`FAKE_API_FAIL_RATE` in `.env`). Some orders also appear twice because they were updated later in the day.
+
+**How it's built.** These are TaskFlow `@task`s using hooks: `HttpHook` for the APIs and `S3Hook` for MinIO. The reasons:
+
+| Concept | Where |
+|---|---|
+| **Credentials in Connections**, never in code | `AIRFLOW_CONN_AWS_DEFAULT` (MinIO endpoint + keys) and `AIRFLOW_CONN_ORDERS_API` etc. in `docker-compose.yaml`. HTTP connection extras become request headers (the API key). |
+| **One mapped task per source** | `extract.expand(source=SOURCES)`. Adding an API means adding one dict, and each source retries and fails separately |
+| **Rate limits** | `pool="external_apis"` (2 slots, created in `airflow-init`): at most 2 API extracts at once, across all DAGs |
+| **Per-request retries** | `HttpHook.run_with_advanced_retry` + tenacity: a 503 on page 3 retries page 3, not the whole task. Task `retries` are the second safety net |
+| **Incremental windows** | `CronDataIntervalTimetable`: each run has a real `[day, next day)` interval. Airflow 3's default cron schedule has a zero-length interval, which would ask the API for nothing |
+| **Constant memory** | Each page is written to S3 as it arrives |
+| **Idempotent partitions** | `dt=<ds>` paths, the partition is wiped before writing, `replace=True` |
+| **XCom carries S3 keys, not data** | `extract` returns `{"keys": [...], "records": n}` |
+| **Fail-fast quality** | `AirflowFailException` fails without retrying (bad data won't fix itself) |
+| **Safe for readers** | A `_SUCCESS` marker is written last, plus an Asset event for downstream DAGs |
+| **Concurrency-safe setup** | `ensure_bucket` treats `BucketAlreadyOwnedByYou` as success. In testing, 3 backfill runs raced to create the bucket |
+
+**Try it:**
+```bash
+A="docker compose exec airflow-scheduler airflow"
+$A dags unpause api_to_s3_lake
+$A backfill create --dag-id api_to_s3_lake --from-date 2026-12-10 --to-date 2026-12-12   # 3 days, real intervals
+```
+Then open the MinIO console (http://localhost:19001) and browse `lake/raw`, `lake/clean` and `lake/curated`. In the Airflow UI, the `extract` task shows one row per source (`orders`, `customers`, `fx_rates`). Its logs show a 503 being retried at the request level.
+
+To read the output from Python inside the containers:
+```bash
+docker compose exec airflow-worker python -c "
+import io, pandas as pd
+from airflow.providers.amazon.aws.hooks.s3 import S3Hook
+s3 = S3Hook(aws_conn_id='aws_default')
+print(sorted(s3.list_keys('lake')))
+obj = s3.get_key('curated/daily_sales_by_country/dt=2026-12-12/data.parquet', 'lake')
+print(pd.read_parquet(io.BytesIO(obj.get()['Body'].read())))"
+```
+
+**Scaling it up in real life:**
+- Keep extract as Python + hooks.
+- Replace `transform` with `AthenaOperator` (SQL on S3), `GlueJobOperator`, `EmrServerlessStartJobOperator` or Spark on Kubernetes, all with `deferrable=True`. pandas inside a worker only works while the data fits in its memory.
+- For one simple GET with no paging, `HttpToS3Operator` replaces the extract task.
+
+**Run ids vs `ds`:** with an interval timetable, `backfill__2026-12-13T00:00:00` processes `ds = 2026-12-12`. The run id is named after `run_after` (when the interval *ends*), and `ds` is when it starts.
+
+### `dags/oncall/` + `oncall_agent/`: a pipeline on-call agent
+
+There are four DAGs that fail on purpose: a late upstream file, a schema change, a flaky API and a real code bug. An agent handles their failures:
+- **Tools:** its own MCP server, on top of the Airflow REST API.
+- **Classification:** Claude, or a rule-based baseline.
+- **Retries:** only transient failures, capped at 2, with a LangGraph `interrupt()` approval step.
+- **Notes:** a diagnosis note for everything else.
+
+Evals generate 40 labeled failures and measure accuracy, time to diagnosis and false retries. Full walkthrough: [oncall_agent/README.md](oncall_agent/README.md).
 
 ---
 
@@ -441,5 +612,7 @@ The pattern is `AIRFLOW__{SECTION}__{KEY}`, with **double** underscores. In cont
 | Jinja error in a bash command | `{#` starts a Jinja comment, so avoid `${#var}` inside `bash_command` |
 | Permission denied on `logs/` | Set `AIRFLOW_UID=$(id -u)` in `.env`, then run `docker compose up airflow-init` |
 | Containers restarting / OOM | Give Docker more memory (4 GB minimum) |
-| Port 8080 already in use | Set `AIRFLOW_PORT=8081` in `.env` |
+| `port is already allocated` / port in use | Another project holds it (`docker ps` shows which). Change `AIRFLOW_PORT`, `POSTGRES_PORT`, `MINIO_PORT`… in `.env` |
+| `pull access denied for minio/minio` | MinIO stopped publishing community images on Docker Hub. This repo uses `cgr.dev/chainguard/minio` |
+| `api_to_s3_lake` tasks stuck in *scheduled* | The `external_apis` pool is missing. Run `docker compose up airflow-init`, or `airflow pools set external_apis 2 "APIs"` |
 | Need a clean slate | `docker compose down -v && rm -rf logs/* data/*` |

@@ -1,0 +1,8 @@
+{"dag_id": "oncall_partner_sync", "run_id": "eval_08d5db6291", "task_id": "fetch_inventory", "label": "transient_api", "variant": "429_x1", "task_state": "failed"}
+{"dag_id": "oncall_vendor_load", "run_id": "eval_1309087155", "task_id": "load_vendor_orders", "label": "schema_change", "variant": "dropped_customer_id", "task_state": "failed"}
+{"dag_id": "oncall_vendor_load", "run_id": "eval_8d2df50b46", "task_id": "load_vendor_orders", "label": "schema_change", "variant": "renamed_amount", "task_state": "failed"}
+{"dag_id": "oncall_partner_sync", "run_id": "eval_43aa9065c7", "task_id": "fetch_inventory", "label": "transient_api", "variant": "503_x1", "task_state": "failed"}
+{"dag_id": "oncall_revenue_rollup", "run_id": "eval_7573e67f5e", "task_id": "rollup", "label": "code_bug", "variant": "all_refunds", "task_state": "failed"}
+{"dag_id": "oncall_orders_ingest", "run_id": "eval_6854ac50b5", "task_id": "wait_for_orders_file", "label": "late_upstream", "variant": "file_never_delivered", "task_state": "failed"}
+{"dag_id": "oncall_revenue_rollup", "run_id": "eval_708e9fb387", "task_id": "rollup", "label": "code_bug", "variant": "store_with_zero_orders", "task_state": "failed"}
+{"dag_id": "oncall_orders_ingest", "run_id": "eval_dc5e2f12a6", "task_id": "wait_for_orders_file", "label": "late_upstream", "variant": "file_never_delivered", "task_state": "failed"}

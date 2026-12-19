@@ -11,6 +11,7 @@ EXPECTED_DAGS = {
     "02_taskflow_basics",
     "retail_sales_pipeline",
     "sales_report_consumer",
+    "api_to_s3_lake",
 }
 
 

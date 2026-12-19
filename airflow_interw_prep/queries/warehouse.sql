@@ -32,3 +32,8 @@ ORDER BY revenue DESC;
 
 \echo '=== Results of 01_basics_operators'
 SELECT * FROM public.basics_results ORDER BY created_at DESC LIMIT 5;
+
+\echo '=== Results saved by 00_lala.py (flavor_classic): one row per run, upserted'
+SELECT run_id, run_after, result, saved_at, times_saved
+FROM public.lala_results
+ORDER BY run_after DESC;

@@ -3,3 +3,5 @@ logs/
 data/
 __pycache__/
 *.pyc
+oncall_agent/state/
+oncall_agent/notes/

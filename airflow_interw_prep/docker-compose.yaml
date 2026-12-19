@@ -13,6 +13,8 @@
 #   airflow-dag-processor -> parses the files in dags/ and serializes them into the DB
 #   airflow-worker        -> Celery worker: actually RUNS the tasks
 #   airflow-triggerer     -> runs async "deferrable" operators/sensors
+#   minio                 -> S3-compatible object storage (the "data lake")   :19000 API, :19001 console (host ports)
+#   fake-api              -> fake vendor APIs for the api_to_s3_lake DAG      :8008
 #   flower (optional)     -> Celery monitoring UI :5555   (docker compose --profile flower up)
 #   airflow-cli (opt.)    -> run ad-hoc CLI commands     (docker compose run airflow-cli ...)
 #
@@ -57,6 +59,31 @@ x-airflow-common:
     AIRFLOW_CONN_FS_DEFAULT: '{"conn_type": "fs", "extra": {"path": "/"}}'
     AIRFLOW_VAR_STORES: '["NYC", "LA", "CHI", "MIA"]'
     AIRFLOW_VAR_DATA_ROOT: '/opt/airflow/data'
+
+    # ---- api_to_s3_lake: S3 (MinIO) + three "vendor" APIs ------------------------
+    # aws conn: login/password = access key/secret; endpoint_url points boto3 at MinIO
+    # instead of AWS. In real AWS you'd drop endpoint_url and use an IAM role.
+    AIRFLOW_CONN_AWS_DEFAULT: '{"conn_type": "aws", "login": "${MINIO_ROOT_USER:-minioadmin}", "password": "${MINIO_ROOT_PASSWORD:-minioadmin}", "extra": {"endpoint_url": "http://minio:9000", "region_name": "us-east-1"}}'
+    # http conns: every non-reserved key in "extra" is sent as an HTTP header.
+    AIRFLOW_CONN_ORDERS_API: '{"conn_type": "http", "host": "fake-api", "port": 8000, "schema": "http", "extra": {"X-API-Key": "demo-key"}}'
+    AIRFLOW_CONN_CRM_API: '{"conn_type": "http", "host": "fake-api", "port": 8000, "schema": "http", "extra": {"X-API-Key": "demo-key"}}'
+    AIRFLOW_CONN_FX_API: '{"conn_type": "http", "host": "fake-api", "port": 8000, "schema": "http", "extra": {"X-API-Key": "demo-key"}}'
+    AIRFLOW_VAR_LAKE_BUCKET: 'lake'
+    # on-call agent demo: partner inventory API (fake-api /v3/inventory)
+    AIRFLOW_CONN_PARTNER_API: '{"conn_type": "http", "host": "fake-api", "port": 8000, "schema": "http", "extra": {"X-API-Key": "demo-key"}}'
+
+    # ---- Secrets backend: HashiCorp Vault (see README "Secrets backend") ---------
+    # Lookup order for every Connection/Variable:
+    #   1. this secrets backend (Vault)  2. AIRFLOW_CONN_* / AIRFLOW_VAR_* env vars  3. metadata DB
+    # Paths below resolve to  <mount_point>/<connections_path>/<conn_id>, e.g.
+    #   secret/airflow/connections/vault_warehouse
+    # In Airflow 3 tasks don't query this directly: they ask the API server, which
+    # uses this backend. ([workers] secrets_backend would let workers query Vault themselves.)
+    # dev token for a LOCAL dev-mode Vault only; real setups use approle/kubernetes/aws auth.
+    AIRFLOW__SECRETS__BACKEND: airflow.providers.hashicorp.secrets.vault.VaultBackend
+    AIRFLOW__SECRETS__BACKEND_KWARGS: '{"url": "http://vault:8200", "token": "${VAULT_DEV_TOKEN:-dev-root-token}", "mount_point": "secret", "connections_path": "airflow/connections", "variables_path": "airflow/variables", "config_path": null}'
+    # Also defined in Vault with a different value, to show which one wins:
+    AIRFLOW_VAR_DEMO_PRECEDENCE: 'from-env-var'
   volumes:
     - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags          # DAG code (hot-reloaded)
     - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs          # task logs
@@ -103,6 +130,78 @@ services:
       retries: 50
       start_period: 30s
     restart: always
+
+  # S3-compatible object storage. Console: http://localhost:19001 (minioadmin / minioadmin)
+  # MinIO no longer publishes community images on Docker Hub; Chainguard's build is used.
+  # The image has no curl/wget, so there is no healthcheck: the DAG retries instead.
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "${MINIO_PORT:-19000}:9000"
+      - "${MINIO_CONSOLE_PORT:-19001}:9001"
+    volumes:
+      - minio-data:/data
+    restart: always
+
+  # Fake third-party APIs (orders / customers / fx). Stdlib-only Python server.
+  fake-api:
+    image: python:3.12-slim
+    command: ["python", "-u", "/app/server.py"]
+    environment:
+      FAIL_RATE: ${FAKE_API_FAIL_RATE:-0.05}
+    volumes:
+      - ./fake_api:/app:ro
+    ports:
+      - "${FAKE_API_PORT:-8008}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  # ---- HashiCorp Vault, DEV MODE: in-memory, unsealed, fixed root token. ------
+  # Learning only: secrets vanish on restart (vault-init re-creates them).
+  vault:
+    image: hashicorp/vault:1.18
+    command: server -dev
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_DEV_TOKEN:-dev-root-token}
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    cap_add:
+      - IPC_LOCK
+    ports:
+      - "${VAULT_PORT:-18200}:8200"     # UI: http://localhost:18200 (token: dev-root-token)
+    healthcheck:
+      test: ["CMD", "sh", "-c", "VAULT_ADDR=http://127.0.0.1:8200 vault status"]
+      interval: 5s
+      retries: 10
+    restart: always
+
+  # One-off: writes the demo secrets into Vault (KV v2 engine mounted at "secret/").
+  vault-init:
+    image: hashicorp/vault:1.18
+    depends_on:
+      vault:
+        condition: service_healthy
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: ${VAULT_DEV_TOKEN:-dev-root-token}
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        # A connection, stored as separate fields (a "conn_uri" key would also work)
+        vault kv put secret/airflow/connections/vault_warehouse \
+          conn_type=postgres host=postgres port=5432 login=airflow password=airflow schema=warehouse
+        # Variables: the value must be under the key "value"
+        vault kv put secret/airflow/variables/report_owner value=data-platform-team
+        vault kv put secret/airflow/variables/demo_precedence value=from-vault
+        echo "seeded:"; vault kv list secret/airflow/connections; vault kv list secret/airflow/variables
 
   airflow-apiserver:
     <<: *airflow-common
@@ -198,6 +297,8 @@ services:
         chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/{logs,dags,plugins,config,data}
         # The entrypoint handles _AIRFLOW_DB_MIGRATE and _AIRFLOW_WWW_USER_CREATE below.
         /entrypoint airflow config list >/dev/null
+        # Pool = max concurrent API calls across ALL DAGs (protects vendor rate limits)
+        /entrypoint airflow pools set external_apis 2 "Concurrent calls to external APIs"
     environment:
       <<: *airflow-common-env
       _AIRFLOW_DB_MIGRATE: 'true'                 # = airflow db migrate
@@ -241,3 +342,4 @@ services:
 
 volumes:
   postgres-db-volume:
+  minio-data:
